@@ -1,13 +1,15 @@
 //! Okna wtyczek: menedżer, ustawienia wtyczki i pytanie o instrukcję.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use libluna_core::style::weight;
 use libluna_core::{
     ButtonState, Color, Event, Insets, KeyEvent, Point, PointerButton, Rect, Size, Theme,
 };
-use libluna_i18n::tr;
-use libluna_render::TextEngine;
+use libluna_i18n::LunaI18n;
+use libluna_render::TextLayout;
 use libluna_widgets::{
     clipboard_command, hover_fill, paint_icon, Button, ButtonVariant, Entry, IconName, PaintCtx,
     TextClipboardCommand,
@@ -34,6 +36,8 @@ pub struct PluginUi {
     pub status: Option<String>,
     pub prompt: Option<Prompt>,
     pub form: Option<Form>,
+    /// Otwarte menu kontekstowe prawej szyny (PPM na kafelku wtyczki).
+    pub rail_menu: Option<crate::rail::RailMenu>,
 }
 
 /// Pytanie o instrukcję dla polecenia wtyczki.
@@ -80,7 +84,11 @@ impl Default for PluginUi {
 
 impl PluginUi {
     pub fn new() -> Self {
-        let url = Entry::new(tr("https://github.com/owner/repo"));
+        Self::with_i18n(Rc::new(RefCell::new(crate::i18n::new("en"))))
+    }
+
+    pub fn with_i18n(i18n: Rc<RefCell<LunaI18n>>) -> Self {
+        let url = Entry::new(i18n.borrow().tr("https://github.com/owner/repo").to_owned());
         Self {
             open: false,
             selected: 0,
@@ -90,6 +98,7 @@ impl PluginUi {
             status: None,
             prompt: None,
             form: None,
+            rail_menu: None,
         }
     }
 }
@@ -103,12 +112,14 @@ struct ManagerLayout {
     commands: Vec<Rect>,
     settings: Rect,
     remove: Rect,
+    /// „Aktualizuj” — widoczne tylko dla wtyczek ze znanym źródłem.
+    update: Rect,
     url: Rect,
     install: Rect,
     status: Rect,
 }
 
-fn manager_layout(app: &App, size: Size, _theme: &Theme, _text: &TextEngine) -> ManagerLayout {
+fn manager_layout(app: &App, size: Size, _theme: &Theme, _text: &dyn TextLayout) -> ManagerLayout {
     let width = (size.width - 80.0).clamp(640.0, MAX_W);
     let height = (size.height - 80.0).clamp(420.0, MAX_H);
     let card = Rect::from_xywh(
@@ -158,7 +169,7 @@ fn manager_layout(app: &App, size: Size, _theme: &Theme, _text: &TextEngine) -> 
     }
 
     let commands_top = detail.y() + 74.0;
-    let commands_bottom = detail.bottom() - 40.0;
+    let commands_bottom = detail.bottom() - 78.0;
     let mut commands = Vec::new();
     if let Some(plugin) = app.plugins.plugins.get(app.plugin_ui.selected) {
         for index in 0..plugin.commands.len() {
@@ -171,6 +182,7 @@ fn manager_layout(app: &App, size: Size, _theme: &Theme, _text: &TextEngine) -> 
     }
     let settings = Rect::from_xywh(detail.x(), detail.bottom() - 32.0, 116.0, 30.0);
     let remove = Rect::from_xywh(settings.right() + 8.0, settings.y(), 108.0, 30.0);
+    let update = Rect::from_xywh(detail.x(), settings.y() - 38.0, 140.0, 30.0);
 
     ManagerLayout {
         card,
@@ -181,6 +193,7 @@ fn manager_layout(app: &App, size: Size, _theme: &Theme, _text: &TextEngine) -> 
         commands,
         settings,
         remove,
+        update,
         url,
         install,
         status,
@@ -300,7 +313,7 @@ fn paint_manager(app: &App, ctx: &mut PaintCtx, size: Size) {
     ctx.label_left(
         lay.card.x() + PAD,
         lay.card.y() + 27.0,
-        &tr("Plugins"),
+        &app.tr("Plugins"),
         theme.typography.heading.size,
         weight::BOLD,
         colors.text,
@@ -322,7 +335,7 @@ fn paint_manager(app: &App, ctx: &mut PaintCtx, size: Size) {
         ctx.label_center(
             lay.list.center().x,
             lay.list.y() + 60.0,
-            &tr("No plugins installed"),
+            &app.tr("No plugins installed"),
             theme.typography.body.size,
             weight::NORMAL,
             colors.dim_text,
@@ -416,17 +429,38 @@ fn paint_manager(app: &App, ctx: &mut PaintCtx, size: Size) {
             button.set_hovered(!busy && hovered(*rect));
             button.paint(ctx, *rect);
         }
-        let mut settings = Button::new(tr("Settings"));
+        let mut settings = Button::new(app.tr("Settings"));
         settings.set_hovered(!busy && hovered(lay.settings));
         settings.paint(ctx, lay.settings);
-        let mut remove = Button::new(tr("Remove")).variant(ButtonVariant::Destructive);
+        let mut remove = Button::new(app.tr("Remove")).variant(ButtonVariant::Destructive);
         remove.set_hovered(!busy && hovered(lay.remove));
         remove.paint(ctx, lay.remove);
+        // Aktualizacja ma sens tylko wtedy, gdy znamy źródło instalacji.
+        if plugins::source_of(plugin).is_some() {
+            let mut update = Button::new(app.tr("Update")).variant(ButtonVariant::Suggested);
+            update.set_hovered(!busy && hovered(lay.update));
+            update.paint(ctx, lay.update);
+        } else {
+            let hint = elide(
+                ctx,
+                &app.tr("Installed manually — no update source"),
+                lay.update.width(),
+                theme.typography.caption.size,
+            );
+            ctx.label_left(
+                lay.update.x(),
+                lay.update.center().y,
+                &hint,
+                theme.typography.caption.size,
+                weight::NORMAL,
+                colors.dim_text,
+            );
+        }
     } else {
         ctx.label_left(
             lay.detail.x(),
             lay.detail.y() + 16.0,
-            &tr("Select a plugin"),
+            &app.tr("Select a plugin"),
             theme.typography.body.size,
             weight::NORMAL,
             colors.dim_text,
@@ -437,7 +471,7 @@ fn paint_manager(app: &App, ctx: &mut PaintCtx, size: Size) {
     let mut url = app.plugin_ui.url.clone();
     url.set_focused(app.plugin_ui.url.is_focused());
     url.paint(ctx, lay.url);
-    let mut install = Button::new(tr("Install")).variant(ButtonVariant::Suggested);
+    let mut install = Button::new(app.tr("Install")).variant(ButtonVariant::Suggested);
     install.set_hovered(!app.plugins.busy() && hovered(lay.install));
     install.paint(ctx, lay.install);
     if let Some(status) = &app.plugin_ui.status {
@@ -476,7 +510,7 @@ fn paint_form(app: &App, ctx: &mut PaintCtx, size: Size) {
         .fill_rounded_rect(lay.card, theme.radius.large, colors.card_bg);
     ctx.scene
         .stroke_rounded_rect(lay.card, theme.radius.large, 1.0, colors.border);
-    let title = format!("{} — {}", tr("Plugin settings"), plugin.name);
+    let title = format!("{} — {}", app.tr("Plugin settings"), plugin.name);
     ctx.label_left(
         lay.card.x() + 18.0,
         lay.card.y() + 26.0,
@@ -525,7 +559,7 @@ fn paint_form(app: &App, ctx: &mut PaintCtx, size: Size) {
             }
             SettingKind::Select(_) | SettingKind::Models => {
                 let label = if form.loading.get(index).copied().unwrap_or(false) {
-                    tr("Loading models…")
+                    app.tr("Loading models…")
                 } else if let Some(option) = form
                     .options
                     .get(index)
@@ -533,9 +567,9 @@ fn paint_form(app: &App, ctx: &mut PaintCtx, size: Size) {
                 {
                     option.clone()
                 } else if form.dynamic.get(index).copied().unwrap_or(false) {
-                    tr("Select model")
+                    app.tr("Select model")
                 } else {
-                    tr("Select")
+                    app.tr("Select")
                 };
                 let mut button = Button::new(label).dropdown(true);
                 button.set_hovered(pointer.is_some_and(|p| control.contains(p)));
@@ -560,10 +594,10 @@ fn paint_form(app: &App, ctx: &mut PaintCtx, size: Size) {
         );
     }
 
-    let mut save = Button::new(tr("Save")).variant(ButtonVariant::Suggested);
+    let mut save = Button::new(app.tr("Save")).variant(ButtonVariant::Suggested);
     save.set_hovered(pointer.is_some_and(|p| lay.save.contains(p)));
     save.paint(ctx, lay.save);
-    let mut cancel = Button::new(tr("Cancel"));
+    let mut cancel = Button::new(app.tr("Cancel"));
     cancel.set_hovered(pointer.is_some_and(|p| lay.cancel.contains(p)));
     cancel.paint(ctx, lay.cancel);
 
@@ -598,7 +632,7 @@ fn picker_layout(
     form: &Form,
     size: Size,
     _theme: &Theme,
-    _text: &TextEngine,
+    _text: &dyn TextLayout,
 ) -> Option<PickerLayout> {
     let picker = form.picker.as_ref()?;
     let filtered = filtered_options(form, picker.setting, picker.query.text());
@@ -674,7 +708,7 @@ fn paint_picker(app: &App, ctx: &mut PaintCtx, size: Size) {
         ctx.label_center(
             lay.list.center().x,
             lay.list.y() + 13.0,
-            &tr("No matches"),
+            &app.tr("No matches"),
             theme.typography.caption.size,
             weight::NORMAL,
             colors.dim_text,
@@ -773,7 +807,7 @@ fn paint_prompt(app: &App, ctx: &mut PaintCtx, size: Size) {
     ctx.label_left(
         lay.card.x() + 18.0,
         lay.card.y() + 56.0,
-        &tr("Prompt or instruction for the plugin"),
+        &app.tr("Prompt or instruction for the plugin"),
         theme.typography.caption.size,
         weight::NORMAL,
         colors.dim_text,
@@ -781,16 +815,22 @@ fn paint_prompt(app: &App, ctx: &mut PaintCtx, size: Size) {
     let mut entry = prompt.entry.clone();
     entry.set_focused(true);
     entry.paint(ctx, lay.entry);
-    let mut run = Button::new(tr("Run")).variant(ButtonVariant::Suggested);
+    let mut run = Button::new(app.tr("Run")).variant(ButtonVariant::Suggested);
     run.set_hovered(pointer.is_some_and(|p| lay.run.contains(p)));
     run.paint(ctx, lay.run);
-    let mut cancel = Button::new(tr("Cancel"));
+    let mut cancel = Button::new(app.tr("Cancel"));
     cancel.set_hovered(pointer.is_some_and(|p| lay.cancel.contains(p)));
     cancel.paint(ctx, lay.cancel);
 }
 
 /// Obsługa wejścia, gdy otwarte są okna wtyczek.
-pub fn handle_events(app: &mut App, event: &Event, size: Size, theme: &Theme, text: &TextEngine) {
+pub fn handle_events(
+    app: &mut App,
+    event: &Event,
+    size: Size,
+    theme: &Theme,
+    text: &dyn TextLayout,
+) {
     if app.plugin_ui.form.is_some() {
         handle_form(app, event, size, theme, text);
     } else if app.plugin_ui.prompt.is_some() {
@@ -800,7 +840,7 @@ pub fn handle_events(app: &mut App, event: &Event, size: Size, theme: &Theme, te
     }
 }
 
-fn handle_manager(app: &mut App, event: &Event, size: Size, theme: &Theme, _text: &TextEngine) {
+fn handle_manager(app: &mut App, event: &Event, size: Size, theme: &Theme, _text: &dyn TextLayout) {
     let lay = manager_layout(app, size, theme, _text);
     match event {
         Event::PointerMotion { position, .. } => {
@@ -810,7 +850,8 @@ fn handle_manager(app: &mut App, event: &Event, size: Size, theme: &Theme, _text
         Event::Scroll(scroll) if lay.list.contains(scroll.position) => {
             let total = app.plugins.plugins.len() as f64 * (ROW_H + ROW_GAP);
             let max = (total - lay.list.height()).max(0.0);
-            app.plugin_ui.scroll = (app.plugin_ui.scroll + scroll.dy).clamp(0.0, max);
+            app.plugin_ui.scroll =
+                (app.plugin_ui.scroll + scroll.notches_y() * (ROW_H + ROW_GAP)).clamp(0.0, max);
         }
         Event::PointerButton(button)
             if button.button == PointerButton::Left && button.state == ButtonState::Pressed =>
@@ -849,6 +890,10 @@ fn handle_manager(app: &mut App, event: &Event, size: Size, theme: &Theme, _text
                 open_form(app);
                 return;
             }
+            if lay.update.contains(p) {
+                update_selected(app);
+                return;
+            }
             if lay.remove.contains(p) {
                 remove_selected(app);
                 return;
@@ -871,6 +916,16 @@ fn handle_manager(app: &mut App, event: &Event, size: Size, theme: &Theme, _text
                 match key.keysym {
                     0xff1b => app.plugin_ui.url.set_focused(false),
                     0xff0d | 0xff8d => start_install(app),
+                    0xff08 if key.modifiers.ctrl => app.plugin_ui.url.delete_word_backward(),
+                    0xffff if key.modifiers.ctrl => app.plugin_ui.url.delete_word_forward(),
+                    0xff51 if key.modifiers.ctrl => app
+                        .plugin_ui
+                        .url
+                        .move_word_left_selecting(key.modifiers.shift),
+                    0xff53 if key.modifiers.ctrl => app
+                        .plugin_ui
+                        .url
+                        .move_word_right_selecting(key.modifiers.shift),
                     0xff08 => app.plugin_ui.url.backspace(),
                     0xffff => app.plugin_ui.url.delete_forward(),
                     0xff51 => app.plugin_ui.url.move_left(),
@@ -884,17 +939,14 @@ fn handle_manager(app: &mut App, event: &Event, size: Size, theme: &Theme, _text
                 app.plugin_ui.open = false;
             }
         }
-        Event::Text(value) if app.plugin_ui.url.is_focused() => {
-            app.plugin_ui.url.insert_str(&plain_text(value));
-        }
         Event::Paste(value) if app.plugin_ui.url.is_focused() => {
-            app.plugin_ui.url.insert_str(value);
+            app.plugin_ui.url.insert_str(&plain_text(value));
         }
         _ => {}
     }
 }
 
-fn handle_form(app: &mut App, event: &Event, size: Size, theme: &Theme, text: &TextEngine) {
+fn handle_form(app: &mut App, event: &Event, size: Size, theme: &Theme, text: &dyn TextLayout) {
     // Popup wyboru ma pierwszeństwo nad resztą formularza.
     if app
         .plugin_ui
@@ -1007,6 +1059,12 @@ fn handle_form(app: &mut App, event: &Event, size: Size, theme: &Theme, text: &T
             }
             let before = entry.text().len();
             match key.keysym {
+                0xff08 if key.modifiers.ctrl => entry.delete_word_backward(),
+                0xffff if key.modifiers.ctrl => entry.delete_word_forward(),
+                0xff51 if key.modifiers.ctrl => entry.move_word_left_selecting(key.modifiers.shift),
+                0xff53 if key.modifiers.ctrl => {
+                    entry.move_word_right_selecting(key.modifiers.shift)
+                }
                 0xff08 => entry.backspace(),
                 0xffff => entry.delete_forward(),
                 0xff51 => entry.move_left(),
@@ -1018,18 +1076,6 @@ fn handle_form(app: &mut App, event: &Event, size: Size, theme: &Theme, text: &T
             }
             if entry.text().len() != before {
                 mark_models_dirty(form);
-            }
-        }
-        Event::Text(value) => {
-            let plain = plain_text(value);
-            if !plain.is_empty() {
-                if let Some(form) = app.plugin_ui.form.as_mut() {
-                    if let Some(entry) = form.entries.get_mut(form.active).and_then(Option::as_mut)
-                    {
-                        entry.insert_str(&plain);
-                    }
-                    mark_models_dirty(form);
-                }
             }
         }
         Event::Paste(value) => {
@@ -1098,17 +1144,18 @@ fn fetch_models(app: &mut App, index: usize) {
         plugin: plugin_index,
         setting: index,
     });
-    app.status = Some(tr("Loading models…"));
+    app.status = Some(app.tr("Loading models…"));
 }
 
 fn open_picker(app: &mut App, setting: usize, anchor: Rect) {
+    let placeholder = app.tr("Search…");
     let Some(form) = app.plugin_ui.form.as_mut() else {
         return;
     };
     if form.options.get(setting).map_or(true, Vec::is_empty) {
         return;
     }
-    let mut query = Entry::new(tr("Search…"));
+    let mut query = Entry::new(placeholder);
     query.set_focused(true);
     form.picker = Some(PickerPopup {
         setting,
@@ -1170,7 +1217,7 @@ fn select_picker(app: &mut App, index: usize) {
     }
 }
 
-fn handle_picker(app: &mut App, event: &Event, size: Size, theme: &Theme, text: &TextEngine) {
+fn handle_picker(app: &mut App, event: &Event, size: Size, theme: &Theme, text: &dyn TextLayout) {
     let Some(lay) = app
         .plugin_ui
         .form
@@ -1221,7 +1268,7 @@ fn handle_picker(app: &mut App, event: &Event, size: Size, theme: &Theme, text: 
             let max = lay.total.saturating_sub(lay.visible) as f64;
             if let Some(form) = app.plugin_ui.form.as_mut() {
                 if let Some(picker) = form.picker.as_mut() {
-                    picker.scroll = (picker.scroll + scroll.dy / 26.0).clamp(0.0, max);
+                    picker.scroll = (picker.scroll + scroll.notches_y()).clamp(0.0, max);
                 }
             }
         }
@@ -1267,6 +1314,14 @@ fn handle_picker(app: &mut App, event: &Event, size: Size, theme: &Theme, text: 
             }
             let before = picker.query.text().len();
             match key.keysym {
+                0xff08 if key.modifiers.ctrl => picker.query.delete_word_backward(),
+                0xffff if key.modifiers.ctrl => picker.query.delete_word_forward(),
+                0xff51 if key.modifiers.ctrl => {
+                    picker.query.move_word_left_selecting(key.modifiers.shift)
+                }
+                0xff53 if key.modifiers.ctrl => {
+                    picker.query.move_word_right_selecting(key.modifiers.shift)
+                }
                 0xff08 => picker.query.backspace(),
                 0xffff => picker.query.delete_forward(),
                 0xff51 => picker.query.move_left(),
@@ -1279,18 +1334,6 @@ fn handle_picker(app: &mut App, event: &Event, size: Size, theme: &Theme, text: 
             if picker.query.text().len() != before {
                 picker.scroll = 0.0;
                 picker.hover = None;
-            }
-        }
-        Event::Text(value) => {
-            let plain = plain_text(value);
-            if !plain.is_empty() {
-                if let Some(form) = app.plugin_ui.form.as_mut() {
-                    if let Some(picker) = form.picker.as_mut() {
-                        picker.query.insert_str(&plain);
-                        picker.scroll = 0.0;
-                        picker.hover = None;
-                    }
-                }
             }
         }
         Event::Paste(value) => {
@@ -1341,7 +1384,7 @@ fn move_picker(app: &mut App, forward: bool, visible: usize) {
     }
 }
 
-fn handle_prompt(app: &mut App, event: &Event, size: Size, theme: &Theme, _text: &TextEngine) {
+fn handle_prompt(app: &mut App, event: &Event, size: Size, theme: &Theme, _text: &dyn TextLayout) {
     let Some(lay) = prompt_layout(app, size, theme) else {
         return;
     };
@@ -1386,6 +1429,14 @@ fn handle_prompt(app: &mut App, event: &Event, size: Size, theme: &Theme, _text:
                 return;
             }
             match key.keysym {
+                0xff08 if key.modifiers.ctrl => prompt.entry.delete_word_backward(),
+                0xffff if key.modifiers.ctrl => prompt.entry.delete_word_forward(),
+                0xff51 if key.modifiers.ctrl => {
+                    prompt.entry.move_word_left_selecting(key.modifiers.shift)
+                }
+                0xff53 if key.modifiers.ctrl => {
+                    prompt.entry.move_word_right_selecting(key.modifiers.shift)
+                }
                 0xff08 => prompt.entry.backspace(),
                 0xffff => prompt.entry.delete_forward(),
                 0xff51 => prompt.entry.move_left(),
@@ -1396,14 +1447,9 @@ fn handle_prompt(app: &mut App, event: &Event, size: Size, theme: &Theme, _text:
                 _ => insert_key_text(&mut prompt.entry, key),
             }
         }
-        Event::Text(value) => {
-            if let Some(prompt) = app.plugin_ui.prompt.as_mut() {
-                prompt.entry.insert_str(&plain_text(value));
-            }
-        }
         Event::Paste(value) => {
             if let Some(prompt) = app.plugin_ui.prompt.as_mut() {
-                prompt.entry.insert_str(value);
+                prompt.entry.insert_str(&plain_text(value));
             }
         }
         _ => {}
@@ -1411,7 +1457,10 @@ fn handle_prompt(app: &mut App, event: &Event, size: Size, theme: &Theme, _text:
 }
 
 fn insert_key_text(entry: &mut Entry, key: &KeyEvent) {
-    if key.modifiers.ctrl || key.modifiers.alt {
+    // Ten panel czyta tekst z `key.text` (nie ma tu `Event::Text`) —
+    // dodanie obu źródeł dublowałoby znaki.
+    let plain_shortcut = (key.modifiers.ctrl && !key.modifiers.level3) || key.modifiers.logo;
+    if plain_shortcut {
         return;
     }
     if let Some(value) = &key.text {
@@ -1432,10 +1481,26 @@ fn start_install(app: &mut App) {
     }
     let url = app.plugin_ui.url.text().trim().to_owned();
     if url.is_empty() {
-        app.plugin_ui.status = Some(tr("Enter a plugin URL"));
+        app.plugin_ui.status = Some(app.tr("Enter a plugin URL"));
         return;
     }
-    app.plugin_ui.status = Some(tr("Installing…"));
+    app.plugin_ui.status = Some(app.tr("Installing…"));
+    app.plugins.job = Some(Job::Install(plugins::spawn_install(url)));
+}
+
+pub fn update_selected(app: &mut App) {
+    if app.plugins.busy() {
+        return;
+    }
+    let Some(plugin) = app.plugins.plugins.get(app.plugin_ui.selected).cloned() else {
+        return;
+    };
+    let Some(url) = plugins::source_of(&plugin) else {
+        app.plugin_ui.status = Some(app.tr("No update source for this plugin"));
+        return;
+    };
+    // Ponowne pobranie tego samego adresu = aktualizacja do najnowszej wersji.
+    app.plugin_ui.status = Some(app.tr("Updating…"));
     app.plugins.job = Some(Job::Install(plugins::spawn_install(url)));
 }
 
@@ -1445,7 +1510,7 @@ fn remove_selected(app: &mut App) {
     };
     match plugins::remove(&plugin) {
         Ok(()) => {
-            app.plugin_ui.status = Some(format!("{}: {}", plugin.name, tr("Removed")));
+            app.plugin_ui.status = Some(format!("{}: {}", plugin.name, app.tr("Removed")));
             app.plugins.reload();
             app.rebuild_menu();
             if app.plugin_ui.selected >= app.plugins.plugins.len() {
@@ -1561,7 +1626,7 @@ fn save_form(app: &mut App) {
     let values = form_values(&plugin, form);
     match plugin.save_values(&values) {
         Ok(()) => {
-            app.plugin_ui.status = Some(format!("{}: {}", plugin.name, tr("Settings saved")));
+            app.plugin_ui.status = Some(format!("{}: {}", plugin.name, app.tr("Settings saved")));
             close_form(app);
         }
         Err(error) => app.show_error(error),
@@ -1593,7 +1658,7 @@ pub fn start(app: &mut App, plugin: usize, command: usize) {
         return;
     };
     if spec.prompt {
-        let mut entry = Entry::new(tr("Write an instruction…"));
+        let mut entry = Entry::new(app.tr("Write an instruction…"));
         entry.set_focused(true);
         app.plugin_ui.open = false;
         app.plugin_ui.prompt = Some(Prompt {
@@ -1675,12 +1740,21 @@ pub fn is_open(app: &App) -> bool {
     app.plugin_ui.open || app.plugin_ui.prompt.is_some() || app.plugin_ui.form.is_some()
 }
 
+/// Zamyka wszystkie okna wtyczek (np. gdy użytkownik otwiera menu edytora).
+pub fn dismiss(app: &mut App) {
+    close_form(app);
+    app.plugin_ui.prompt = None;
+    app.plugin_ui.open = false;
+    app.plugin_ui.rail_menu = None;
+    app.plugin_ui.url.set_focused(false);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plugins::{Context, Output, Plugin, PluginCommand};
     use libluna_core::{ButtonState, KeyEvent, Modifiers};
-    use libluna_render::Scene;
+    use libluna_render::{Scene, TextEngine};
 
     fn demo() -> Plugin {
         Plugin {

@@ -1,11 +1,13 @@
 //! Stan edytora: wiele zakładek, workspace, wbudowany manager plików i dialogi.
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use libluna_core::{Point, Rect, ThemeSettings, WindowEvent};
-use libluna_i18n::{set_locale, tr};
+use libluna_i18n::LunaI18n;
 use libluna_platform::{run as run_app, AppConfig, Frame};
 use libluna_widgets::{
     AlertDialog, CodeView, Entry, Menu, MenuEntry, SearchEntry, Tab, TabBar, WindowControl,
@@ -52,26 +54,26 @@ pub enum PromptKind {
 }
 
 impl PromptKind {
-    pub fn title(self) -> String {
+    pub fn title(self, app: &App) -> String {
         match self {
-            Self::NewFile => tr("New file"),
-            Self::NewFolder => tr("New folder"),
-            Self::Rename => tr("Rename"),
+            Self::NewFile => app.tr("New file"),
+            Self::NewFolder => app.tr("New folder"),
+            Self::Rename => app.tr("Rename"),
         }
     }
 
-    pub fn placeholder(self) -> String {
+    pub fn placeholder(self, app: &App) -> String {
         match self {
-            Self::NewFile => tr("File name"),
-            Self::NewFolder => tr("Folder name"),
-            Self::Rename => tr("New name"),
+            Self::NewFile => app.tr("File name"),
+            Self::NewFolder => app.tr("Folder name"),
+            Self::Rename => app.tr("New name"),
         }
     }
 
-    pub fn submit_label(self) -> String {
+    pub fn submit_label(self, app: &App) -> String {
         match self {
-            Self::Rename => tr("Rename"),
-            _ => tr("Create"),
+            Self::Rename => app.tr("Rename"),
+            _ => app.tr("Create"),
         }
     }
 }
@@ -93,6 +95,26 @@ pub struct TreeMenu {
     pub anchor: Rect,
     pub menu: Menu,
 }
+
+/// Czego dotyczy menu kontekstowe edytora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorMenuKind {
+    /// Obszar tekstu edytora.
+    Editor,
+    /// Zakładka o podanym indeksie.
+    Tab(usize),
+}
+
+/// Menu kontekstowe (PPM) edytora albo zakładki.
+#[derive(Debug, Clone)]
+pub struct EditorMenu {
+    pub kind: EditorMenuKind,
+    pub anchor: Rect,
+    pub menu: Menu,
+}
+
+/// Opóźnienie autozapisu po ostatniej edycji.
+const AUTOSAVE_DELAY: Duration = Duration::from_millis(900);
 
 /// Indeksy akcji w menu kontekstowym drzewa.
 pub const TREE_OPEN: usize = 0;
@@ -120,6 +142,8 @@ pub struct Pending {
 
 /// Stan aplikacji.
 pub struct App {
+    /// Instancja tłumaczeń należąca do aplikacji (nie do biblioteki).
+    i18n: Rc<RefCell<LunaI18n>>,
     pub docs: Vec<Document>,
     pub active: usize,
     pub tabs: TabBar,
@@ -128,6 +152,7 @@ pub struct App {
     pub goto: Option<GoToDialog>,
     pub prompt: Option<Prompt>,
     pub tree_menu: Option<TreeMenu>,
+    pub editor_menu: Option<EditorMenu>,
     pub pending_delete: Option<(PathBuf, AlertDialog)>,
     pub settings_open: bool,
     pub prefs: Prefs,
@@ -154,11 +179,32 @@ pub struct App {
     pub pending: Pending,
     pub reveal_cursor: bool,
     pub clipboard_text: Option<String>,
+    /// Historia schowka (MRU) — źródło palety Ctrl+Shift+V.
+    ///
+    /// Clipboard history (MRU) backing the Ctrl+Shift+V palette.
+    pub paste_history: Vec<String>,
+    /// Otwarta paleta historii schowka.
+    pub paste_menu: Option<Menu>,
+    /// Podświetlony wiersz palety (nawigacja klawiaturą).
+    pub paste_index: usize,
+    /// Tekst do selekcji pierwotnej (PRIMARY) — wysyłany po każdym zaznaczeniu,
+    /// żeby środkowy przycisk w innym oknie wkleił to samo co `Ctrl+C`.
+    pub primary_text: Option<String>,
     pub paste_requested: bool,
+    /// Prośba o wklejenie selekcji pierwotnej (środkowy przycisk myszy).
+    pub primary_paste_requested: bool,
     pub dragging_selection: bool,
+    /// Trwa przeciąganie prostokątnego (kolumnowego) zaznaczenia (Alt+drag).
+    pub dragging_rect: bool,
     pub drag_anchor: usize,
     pub workspace_focused: bool,
     last_workspace_click: Option<(Instant, PathBuf)>,
+    /// Ostatni klik w obszarze tekstu: ( czas, pozycja, licznik ) — dwu-/trójklik.
+    ///
+    /// Last click in the text area: (time, position, count) for double/triple click.
+    last_editor_click: Option<(Instant, Point, u8)>,
+    /// Kiedy ostatnio zaszła edycja (do autozapisu po bezczynności).
+    last_edit: Option<Instant>,
     /// Zainstalowane wtyczki i praca w tle.
     pub plugins: plugins::PluginHost,
     /// Stan okien wtyczek (menedżer, ustawienia, pytanie o instrukcję).
@@ -180,13 +226,19 @@ impl App {
 
     /// Tworzy aplikację z wczytanymi preferencjami (używane przez `run`).
     pub fn with_prefs(prefs: Prefs) -> Self {
+        Self::with_prefs_and_i18n(prefs, Rc::new(RefCell::new(crate::i18n::new("en"))))
+    }
+
+    /// Tworzy aplikację z instancją i18n przekazaną przez aplikację.
+    pub fn with_prefs_and_i18n(prefs: Prefs, i18n: Rc<RefCell<LunaI18n>>) -> Self {
         let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let chat_open = prefs.chat_open;
-        let docs = vec![Document::new()];
-        let mut workspace = Workspace::new(root);
+        let docs = vec![Document::new_with_i18n(Rc::clone(&i18n))];
+        let mut workspace = Workspace::with_i18n(root, Rc::clone(&i18n));
         workspace.configure(prefs.show_hidden, prefs.skip_build_dirs);
         workspace.visible = prefs.show_workspace;
         let mut app = Self {
+            i18n: Rc::clone(&i18n),
             docs,
             active: 0,
             tabs: TabBar::default(),
@@ -195,6 +247,7 @@ impl App {
             goto: None,
             prompt: None,
             tree_menu: None,
+            editor_menu: None,
             pending_delete: None,
             settings_open: false,
             prefs,
@@ -218,14 +271,22 @@ impl App {
             pending: Pending::default(),
             reveal_cursor: true,
             clipboard_text: None,
+            paste_history: Vec::new(),
+            paste_menu: None,
+            paste_index: 0,
+            primary_text: None,
             paste_requested: false,
+            primary_paste_requested: false,
             dragging_selection: false,
+            dragging_rect: false,
             drag_anchor: 0,
             workspace_focused: false,
             last_workspace_click: None,
-            plugins: plugins::PluginHost::new(),
-            plugin_ui: PluginUi::new(),
-            chat: crate::chat::Chat::new(chat_open),
+            last_editor_click: None,
+            last_edit: None,
+            plugins: plugins::PluginHost::default(),
+            plugin_ui: PluginUi::with_i18n(Rc::clone(&i18n)),
+            chat: crate::chat::Chat::with_i18n(chat_open, i18n),
         };
         app.docs[0].view.set_tab_width(app.prefs.tab_width);
         app.rebuild_menu();
@@ -235,12 +296,41 @@ impl App {
 
     /// Dokument z tekstem (używany przez `editor-render`).
     pub fn with_text(path: Option<PathBuf>, text: &str) -> Self {
-        let mut app = Self::new();
-        let mut document = Document::with_text(path, text);
+        Self::with_text_and_i18n(path, text, Rc::new(RefCell::new(crate::i18n::new("en"))))
+    }
+
+    /// Dokument z tekstem i instancją i18n (podglądy, testy).
+    pub fn with_text_and_i18n(
+        path: Option<PathBuf>,
+        text: &str,
+        i18n: Rc<RefCell<LunaI18n>>,
+    ) -> Self {
+        let mut app = Self::with_prefs_and_i18n(Prefs::default(), i18n);
+        let mut document = Document::with_text_and_i18n(path, text, Rc::clone(&app.i18n));
         document.view.set_tab_width(app.prefs.tab_width);
         app.docs[0] = document;
         app.activate_active();
         app
+    }
+
+    /// Instancja tłumaczeń współdzielona z modułami UI.
+    pub fn i18n(&self) -> &Rc<RefCell<LunaI18n>> {
+        &self.i18n
+    }
+
+    /// Tłumaczy klucz w instancji i18n tej aplikacji.
+    pub fn tr(&self, key: &str) -> String {
+        self.i18n.borrow().tr(key).to_owned()
+    }
+
+    /// Tłumaczy klucz z podstawieniem `{argumentów}`.
+    pub fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        self.i18n.borrow().tr_args(key, args)
+    }
+
+    /// Kod języka wybranego w instancji aplikacji.
+    pub fn language_code(&self) -> String {
+        self.i18n.borrow().language_code().to_owned()
     }
 
     // ── Dostęp do aktywnego dokumentu ──────────────────────────────────────
@@ -305,7 +395,7 @@ impl App {
                 .into_iter()
                 .map(|title| Tab::new(title).closable(true))
                 .collect();
-            let mut bar = TabBar::with_tabs(tabs);
+            let mut bar = TabBar::with_tabs(tabs).flat(true);
             bar.set_selected(self.active);
             self.tabs = bar;
         } else {
@@ -346,12 +436,12 @@ impl App {
 
     /// Dodaje nowy, pusty dokument jako zakładkę.
     pub fn new_file(&mut self) {
-        let mut document = Document::new();
+        let mut document = Document::new_with_i18n(Rc::clone(&self.i18n));
         document.view.set_tab_width(self.prefs.tab_width);
         self.docs.push(document);
         self.active = self.docs.len() - 1;
         self.workspace_focused = false;
-        self.status = Some(tr("New file"));
+        self.status = Some(self.tr("New file"));
         self.activate_active();
     }
 
@@ -366,7 +456,7 @@ impl App {
             self.select_tab(index);
             return;
         }
-        match Document::load(path) {
+        match Document::load_with_i18n(path, Rc::clone(&self.i18n)) {
             Ok(mut document) => {
                 document.view.set_tab_width(self.prefs.tab_width);
                 // Otwarcie pliku poza projektem przenosi panel na jego katalog.
@@ -385,7 +475,7 @@ impl App {
                     self.docs.push(document);
                     self.active = self.docs.len() - 1;
                 }
-                self.status = Some(tr("Opened"));
+                self.status = Some(self.tr("Opened"));
                 self.workspace_focused = false;
                 self.workspace.refresh();
                 let opened = self.doc().path.clone();
@@ -407,7 +497,7 @@ impl App {
             self.activate_active();
             self.confirm = Some(Confirm {
                 after: AfterSave::CloseTab(index),
-                dialog: save_confirm(tr("Save changes before closing the tab?")),
+                dialog: save_confirm(self, self.tr("Save changes before closing the tab?")),
                 can_save: true,
             });
         } else {
@@ -444,14 +534,14 @@ impl App {
             .filter(|doc| doc.dirty)
             .all(|doc| doc.path.is_some());
         let dialog = if all_have_paths {
-            save_confirm(tr("Save changes before closing?"))
+            save_confirm(self, self.tr("Save changes before closing?"))
         } else {
             AlertDialog::new(
-                tr("Unsaved changes"),
-                tr("Some files have no path. Unsaved changes will be lost."),
+                self.tr("Unsaved changes"),
+                self.tr("Some files have no path. Unsaved changes will be lost."),
             )
-            .button(tr("Discard"))
-            .button(tr("Cancel"))
+            .button(self.tr("Discard"))
+            .button(self.tr("Cancel"))
         };
         self.confirm = Some(Confirm {
             after: AfterSave::CloseWindow,
@@ -500,7 +590,7 @@ impl App {
                 return;
             }
         }
-        self.status = Some(tr("File saved"));
+        self.status = Some(self.tr("File saved"));
         self.sync_tabs();
         self.workspace.refresh();
         self.perform_after_save(AfterSave::CloseWindow);
@@ -510,6 +600,9 @@ impl App {
 
     fn after_edit(&mut self) {
         self.reveal_cursor = true;
+        if self.doc().dirty {
+            self.last_edit = Some(Instant::now());
+        }
         self.sync_tabs();
     }
 
@@ -537,6 +630,57 @@ impl App {
         self.after_edit();
     }
 
+    /// Ctrl+Backspace: usuwa token przed kursorem (z undo).
+    pub fn delete_word_backward(&mut self) {
+        self.doc_mut().delete_word_backward();
+        self.after_edit();
+    }
+
+    /// Ctrl+Delete: usuwa token za kursorem (z undo).
+    pub fn delete_word_forward(&mut self) {
+        self.doc_mut().delete_word_forward();
+        self.after_edit();
+    }
+
+    /// Ctrl+/: komentuje albo odkomentowuje zaznaczone linie.
+    pub fn toggle_comment(&mut self) {
+        self.doc_mut().toggle_comment();
+        self.after_edit();
+    }
+
+    /// Alt+↑/↓: przesuwa zaznaczone linie (albo bieżącą) w górę/w dół.
+    pub fn move_lines(&mut self, direction: isize) {
+        self.doc_mut().move_lines(direction);
+        self.after_edit();
+    }
+
+    /// Ctrl+Shift+K: usuwa zaznaczone linie (albo bieżącą).
+    pub fn delete_line(&mut self) {
+        self.doc_mut().delete_line();
+        self.after_edit();
+    }
+
+    /// Licznik kliknięć w obszarze tekstu: 1 = pojedynczy, 2 = dwuklik, 3 = trójklik.
+    /// Kolejne kliknięcia muszą zmieścić się w 400 ms i 4 px od poprzedniego.
+    ///
+    /// Text-area click counter: 1 = single, 2 = double, 3 = triple click.
+    /// Consecutive clicks must land within 400 ms and 4 px of the previous one.
+    pub fn editor_click_count(&mut self, point: Point) -> u8 {
+        let now = Instant::now();
+        let count = match self.last_editor_click {
+            Some((last, last_point, count))
+                if now.duration_since(last) <= Duration::from_millis(400)
+                    && (point.x - last_point.x).abs() <= 4.0
+                    && (point.y - last_point.y).abs() <= 4.0 =>
+            {
+                (count + 1).min(3)
+            }
+            _ => 1,
+        };
+        self.last_editor_click = Some((now, point, count));
+        count
+    }
+
     pub fn tab(&mut self, unindent: bool) {
         self.doc_mut().tab(unindent);
         self.after_edit();
@@ -554,21 +698,99 @@ impl App {
 
     pub fn copy(&mut self) {
         if let Some(text) = self.doc().copy() {
+            self.remember_paste(&text);
             self.clipboard_text = Some(text);
-            self.status = Some(tr("Copied"));
+            self.status = Some(self.tr("Copied"));
         }
     }
 
     pub fn cut(&mut self) {
         if let Some(text) = self.doc_mut().cut() {
+            self.remember_paste(&text);
             self.clipboard_text = Some(text);
-            self.status = Some(tr("Cut"));
+            self.status = Some(self.tr("Cut"));
             self.after_edit();
         }
     }
 
     pub fn paste_text(&mut self, text: &str) {
-        self.insert_text(text);
+        self.doc_mut().paste_text(text);
+        self.after_edit();
+    }
+
+    // ── Historia schowka ───────────────────────────────────────────────────
+
+    /// Dopisuje tekst do historii (MRU, bez duplikatów i pustych wpisów).
+    ///
+    /// Adds text to the MRU history, deduplicated and without blank entries.
+    pub fn remember_paste(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.paste_history.first().map(String::as_str) == Some(text) {
+            return;
+        }
+        if let Some(position) = self.paste_history.iter().position(|item| item == text) {
+            self.paste_history.remove(position);
+        }
+        self.paste_history.insert(0, text.to_owned());
+        self.paste_history.truncate(PASTE_HISTORY_LIMIT);
+    }
+
+    /// Otwiera paletę historii schowka (Ctrl+Shift+V).
+    pub fn open_paste_menu(&mut self) {
+        if self.paste_history.is_empty() {
+            self.status = Some(self.tr("Clipboard history is empty"));
+            return;
+        }
+        let entries = self
+            .paste_history
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                MenuEntry::action(paste_preview(item)).shortcut((index + 1).to_string())
+            })
+            .collect();
+        let mut menu = Menu::new(entries);
+        menu.set_hovered(Some(0));
+        self.paste_index = 0;
+        self.paste_menu = Some(menu);
+    }
+
+    /// Przesuwa podświetlenie palety o `delta` wierszy.
+    pub fn move_paste_selection(&mut self, delta: isize) {
+        let count = self.paste_history.len();
+        if count == 0 {
+            return;
+        }
+        let last = count - 1;
+        let next = if delta < 0 {
+            self.paste_index.saturating_sub(delta.unsigned_abs())
+        } else {
+            (self.paste_index + delta as usize).min(last)
+        };
+        self.paste_index = next;
+        if let Some(menu) = self.paste_menu.as_mut() {
+            menu.set_hovered(Some(next));
+        }
+    }
+
+    /// Wkleja wpis historii o danym indeksie i przenosi go na początek MRU.
+    pub fn paste_from_history(&mut self, index: usize) {
+        self.paste_menu = None;
+        let Some(text) = self.paste_history.get(index).cloned() else {
+            return;
+        };
+        self.paste_history.remove(index);
+        self.paste_history.insert(0, text.clone());
+        self.paste_text(&text);
+        self.status = Some(self.tr("Pasted"));
+    }
+
+    /// Wkleja podświetlony wpis palety (Enter).
+    pub fn accept_paste_selection(&mut self) {
+        let index = self.paste_index;
+        self.paste_from_history(index);
     }
 
     // ── Zapis i menedżer plików ────────────────────────────────────────────
@@ -586,8 +808,11 @@ impl App {
     }
 
     fn saved(&mut self) {
-        self.status = Some(tr("File saved"));
+        self.status = Some(self.tr("File saved"));
         self.workspace_focused = false;
+        if !self.dirty() {
+            self.last_edit = None;
+        }
         self.sync_tabs();
         self.workspace.refresh();
         if let Some(after) = self.after_save.take() {
@@ -609,7 +834,11 @@ impl App {
             .clone()
             .or_else(|| Some(self.workspace.root.clone()))
             .unwrap_or_else(|| self.workspace.root.clone());
-        self.browser = Some(FileBrowser::new(BrowserMode::Open, start));
+        self.browser = Some(FileBrowser::with_i18n(
+            BrowserMode::Open,
+            start,
+            Rc::clone(&self.i18n),
+        ));
     }
 
     pub fn open_save_browser(&mut self) {
@@ -618,13 +847,18 @@ impl App {
             .path
             .clone()
             .unwrap_or_else(|| self.workspace.root.join("untitled.txt"));
-        self.browser = Some(FileBrowser::new(BrowserMode::Save, start));
+        self.browser = Some(FileBrowser::with_i18n(
+            BrowserMode::Save,
+            start,
+            Rc::clone(&self.i18n),
+        ));
     }
 
     pub fn open_folder_browser(&mut self) {
-        self.browser = Some(FileBrowser::new(
+        self.browser = Some(FileBrowser::with_i18n(
             BrowserMode::Folder,
             self.workspace.root.clone(),
+            Rc::clone(&self.i18n),
         ));
     }
 
@@ -642,15 +876,18 @@ impl App {
             BrowserOutcome::Folder(path) => {
                 self.workspace.set_root(path);
                 self.workspace.visible = true;
-                self.status = Some(tr("Workspace folder changed"));
+                self.status = Some(self.tr("Workspace folder changed"));
             }
             BrowserOutcome::Save(path) => {
                 if path.exists() {
                     self.overwrite = Some((
                         path,
-                        AlertDialog::new(tr("File exists"), tr("Overwrite the existing file?"))
-                            .button(tr("Overwrite"))
-                            .button(tr("Cancel")),
+                        AlertDialog::new(
+                            self.tr("File exists"),
+                            self.tr("Overwrite the existing file?"),
+                        )
+                        .button(self.tr("Overwrite"))
+                        .button(self.tr("Cancel")),
                     ));
                 } else {
                     self.save_as(path);
@@ -681,6 +918,7 @@ impl App {
     // ── Workspace ──────────────────────────────────────────────────────────
 
     pub fn toggle_workspace(&mut self) {
+        self.editor_menu = None;
         self.workspace.toggle_visible();
         self.prefs.show_workspace = self.workspace.visible;
         self.prefs_dirty = true;
@@ -701,7 +939,7 @@ impl App {
         self.tree_menu = Some(TreeMenu {
             path: row.path.clone(),
             anchor,
-            menu: workspace_menu(&row),
+            menu: workspace_menu(self, &row),
         });
     }
 
@@ -731,9 +969,116 @@ impl App {
         self.workspace_focused = true;
     }
 
+    /// Otwiera menu kontekstowe obszaru tekstu (PPM w edytorze).
+    pub fn open_editor_menu(&mut self, anchor: Rect) {
+        self.menu_open = false;
+        self.tree_menu = None;
+        self.editor_menu = Some(EditorMenu {
+            kind: EditorMenuKind::Editor,
+            anchor,
+            menu: editor_context_menu(self),
+        });
+    }
+
+    /// Otwiera menu kontekstowe zakładki (PPM na nazwie otwartego pliku).
+    pub fn open_tab_menu(&mut self, index: usize, anchor: Rect) {
+        if index >= self.docs.len() {
+            return;
+        }
+        self.menu_open = false;
+        self.tree_menu = None;
+        self.editor_menu = Some(EditorMenu {
+            kind: EditorMenuKind::Tab(index),
+            anchor,
+            menu: tab_context_menu(self, index),
+        });
+    }
+
+    /// Wykonuje akcję menu kontekstowego edytora/zakładki.
+    pub fn editor_menu_action(&mut self, action: usize) {
+        let Some(menu) = self.editor_menu.take() else {
+            return;
+        };
+        match menu.kind {
+            EditorMenuKind::Editor => match action {
+                0 => self.cut(),
+                1 => self.copy(),
+                2 => {
+                    self.focus_editor();
+                    self.paste_requested = true;
+                }
+                4 => {
+                    self.focus_editor();
+                    self.view_mut().select_all();
+                    self.reveal_cursor = true;
+                }
+                6 => self.undo(),
+                7 => self.redo(),
+                9 => self.open_goto_dialog(),
+                _ => {}
+            },
+            EditorMenuKind::Tab(index) => match action {
+                0 => self.close_tab(index),
+                2 => {
+                    if let Some(path) = self.docs.get(index).and_then(|doc| doc.path.clone()) {
+                        self.copy_text_status(path.display().to_string());
+                    }
+                }
+                3 => {
+                    if let Some(doc) = self.docs.get(index) {
+                        self.copy_text_status(doc.name());
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn copy_text_status(&mut self, text: String) {
+        self.clipboard_text = Some(text);
+        self.status = Some(self.tr("Copied"));
+    }
+
+    /// Autozapis: po chwili bez edycji zapisuje pliki z ścieżką.
+    pub fn autosave_if_due(&mut self) {
+        if !self.prefs.autosave {
+            self.last_edit = None;
+            return;
+        }
+        let Some(last) = self.last_edit else {
+            return;
+        };
+        if last.elapsed() < AUTOSAVE_DELAY {
+            return;
+        }
+        self.last_edit = None;
+        let mut saved = false;
+        let mut error = None;
+        for doc in &mut self.docs {
+            if doc.dirty && doc.path.is_some() {
+                match doc.save() {
+                    Ok(()) => saved = true,
+                    Err(message) => {
+                        error = Some(message);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(message) = error {
+            self.show_error(message);
+            return;
+        }
+        if saved {
+            self.status = Some(self.tr("Autosaved"));
+            self.sync_tabs();
+            self.workspace.refresh();
+        }
+    }
+
     /// Otwiera okno nazwy dla nowego pliku/folderu albo zmiany nazwy.
     pub fn begin_prompt(&mut self, kind: PromptKind, target: PathBuf) {
-        let mut entry = Entry::new(kind.placeholder());
+        let mut entry = Entry::new(kind.placeholder(self));
         if kind == PromptKind::Rename {
             if let Some(name) = target.file_name().and_then(|name| name.to_str()) {
                 entry.set_text(name);
@@ -774,11 +1119,11 @@ impl App {
         };
         let value = prompt.entry.text().trim().to_owned();
         if value.is_empty() {
-            self.set_prompt_error(tr("Enter a name"));
+            self.set_prompt_error(self.tr("Enter a name"));
             return;
         }
         if value == "." || value == ".." || value.contains('/') || value.contains('\\') {
-            self.set_prompt_error(tr("Name cannot contain / or \\"));
+            self.set_prompt_error(self.tr("Name cannot contain / or \\"));
             return;
         }
         let kind = prompt.kind;
@@ -787,7 +1132,7 @@ impl App {
             PromptKind::NewFile => {
                 let path = target.join(&value);
                 if path.exists() {
-                    Err(tr("Already exists"))
+                    Err(self.tr("Already exists"))
                 } else {
                     std::fs::write(&path, "")
                         .map(|()| path)
@@ -797,7 +1142,7 @@ impl App {
             PromptKind::NewFolder => {
                 let path = target.join(&value);
                 if path.exists() {
-                    Err(tr("Already exists"))
+                    Err(self.tr("Already exists"))
                 } else {
                     std::fs::create_dir(&path)
                         .map(|()| path)
@@ -813,7 +1158,7 @@ impl App {
                 if path == target {
                     Ok(target.clone())
                 } else if path.exists() {
-                    Err(tr("Already exists"))
+                    Err(self.tr("Already exists"))
                 } else {
                     std::fs::rename(&target, &path)
                         .map(|()| path)
@@ -829,16 +1174,16 @@ impl App {
                     PromptKind::NewFile => {
                         self.open_path(path);
                         self.workspace_focused = false;
-                        self.status = Some(tr("File created"));
+                        self.status = Some(self.tr("File created"));
                     }
                     PromptKind::NewFolder => {
                         self.workspace.focus_dir(&path);
-                        self.status = Some(tr("Folder created"));
+                        self.status = Some(self.tr("Folder created"));
                     }
                     PromptKind::Rename => {
                         self.retarget_documents(&target, &path);
                         self.workspace.reveal(&path);
-                        self.status = Some(tr("Renamed"));
+                        self.status = Some(self.tr("Renamed"));
                     }
                 }
             }
@@ -888,13 +1233,13 @@ impl App {
         let body = format!(
             "{}\n\n{}",
             name,
-            tr("The item and any open tabs will be closed.")
+            self.tr("The item and any open tabs will be closed.")
         );
         self.pending_delete = Some((
             path,
-            AlertDialog::new(tr("Delete"), body)
-                .button(tr("Delete"))
-                .button(tr("Cancel")),
+            AlertDialog::new(self.tr("Delete"), body)
+                .button(self.tr("Delete"))
+                .button(self.tr("Cancel")),
         ));
     }
 
@@ -924,7 +1269,8 @@ impl App {
                         .is_some_and(|open| open.starts_with(&path))
                 });
                 if self.docs.is_empty() {
-                    self.docs.push(Document::new());
+                    self.docs
+                        .push(Document::new_with_i18n(Rc::clone(&self.i18n)));
                 }
                 self.active = self.active.min(self.docs.len() - 1);
                 self.activate_active();
@@ -932,7 +1278,7 @@ impl App {
                 self.workspace.preview = None;
                 self.workspace.refresh();
                 self.workspace.scroll = 0.0;
-                self.status = Some(tr("Deleted"));
+                self.status = Some(self.tr("Deleted"));
             }
             Err(error) => self.show_error(error.to_string()),
         }
@@ -1059,11 +1405,12 @@ impl App {
     // ── Wyszukiwanie ───────────────────────────────────────────────────────
 
     pub fn toggle_find(&mut self) {
+        self.editor_menu = None;
         if self.find.is_some() {
             self.close_find();
             return;
         }
-        let mut entry = SearchEntry::new(tr("Find…"));
+        let mut entry = SearchEntry::new(self.tr("Find…"));
         if let Some(text) = self.view().selected_text() {
             if !text.contains('\n') {
                 entry.set_text(text);
@@ -1144,7 +1491,8 @@ impl App {
     // ── Dialogi i menu ─────────────────────────────────────────────────────
 
     pub fn open_goto_dialog(&mut self) {
-        let mut entry = Entry::new(tr("Line number"));
+        self.editor_menu = None;
+        let mut entry = Entry::new(self.tr("Line number"));
         entry.set_focused(true);
         self.goto = Some(GoToDialog { entry, error: None });
     }
@@ -1155,8 +1503,9 @@ impl App {
         };
         let value = dialog.entry.text().trim().to_owned();
         let Ok(line) = value.parse::<usize>() else {
+            let message = self.tr("Enter a number");
             if let Some(dialog) = self.goto.as_mut() {
-                dialog.error = Some(tr("Enter a number"));
+                dialog.error = Some(message);
             }
             return;
         };
@@ -1168,17 +1517,17 @@ impl App {
 
     pub fn show_error(&mut self, message: String) {
         self.browser = None;
-        self.error = Some(AlertDialog::new(tr("Error"), message).button(tr("OK")));
+        self.error = Some(AlertDialog::new(self.tr("Error"), message).button(self.tr("OK")));
     }
 
     pub fn show_about(&mut self) {
         let body = format!(
             "Luna Editor {}\n{}\n\n{}\n\n© 2026 Luna Project · GPL-3.0-or-later",
             env!("CARGO_PKG_VERSION"),
-            tr("Edit text and source code with syntax highlighting."),
-            tr("Rust, TOML, JSON, Markdown, Shell, C/C++, Python, HTML, CSS, JavaScript, PHP, YAML.")
+            self.tr("Edit text and source code with syntax highlighting."),
+            self.tr("Rust, TOML, JSON, Markdown, Shell, C/C++, Python, HTML, CSS, JavaScript, PHP, YAML.")
         );
-        self.error = Some(AlertDialog::new(tr("About"), body).button(tr("OK")));
+        self.error = Some(AlertDialog::new(self.tr("About"), body).button(self.tr("OK")));
     }
 
     // ── Ustawienia ─────────────────────────────────────────────────────────
@@ -1186,6 +1535,7 @@ impl App {
     pub fn open_settings(&mut self) {
         self.menu_open = false;
         self.tree_menu = None;
+        self.editor_menu = None;
         self.settings_open = true;
     }
 
@@ -1227,6 +1577,14 @@ impl App {
         self.prefs_dirty = true;
     }
 
+    pub fn toggle_autosave(&mut self) {
+        self.prefs.autosave = !self.prefs.autosave;
+        self.prefs_dirty = true;
+        if !self.prefs.autosave {
+            self.last_edit = None;
+        }
+    }
+
     /// Zapisuje preferencje, jeśli użytkownik coś zmienił.
     pub fn save_prefs_if_dirty(&mut self) {
         if self.prefs_dirty {
@@ -1261,7 +1619,10 @@ impl App {
 
     /// Odbudowuje menu: pozycje bazowe + polecenia zainstalowanych wtyczek.
     pub fn rebuild_menu(&mut self) {
-        let (entries, map) = menu_entries_with_plugins(&self.plugins.plugins);
+        let (entries, map) = {
+            let i18n = self.i18n.borrow();
+            menu_entries_with_plugins(&i18n, &self.plugins.plugins)
+        };
         self.menu = Menu::new(entries);
         self.menu_map = map;
     }
@@ -1271,6 +1632,8 @@ impl App {
     /// Otwiera menedżer wtyczek (odświeża listę z dysku).
     pub fn open_plugins(&mut self) {
         self.menu_open = false;
+        self.tree_menu = None;
+        self.editor_menu = None;
         self.hover_menu = false;
         self.hover_workspace_toggle = false;
         self.hover_workspace_row = None;
@@ -1313,7 +1676,7 @@ impl App {
         });
         self.plugin_ui.open = false;
         self.plugin_ui.prompt = None;
-        self.status = Some(format!("{}: {}", plugin.name, tr("Working…")));
+        self.status = Some(format!("{}: {}", plugin.name, self.tr("Working…")));
     }
 
     /// Sprawdza, czy praca w tle (instalacja/uruchomienie) się zakończyła.
@@ -1346,7 +1709,7 @@ impl App {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.status = None;
-                    self.show_error(tr("Installation ended without a result"));
+                    self.show_error(self.tr("Installation ended without a result"));
                 }
             },
             Job::Run {
@@ -1357,7 +1720,7 @@ impl App {
             } => match receiver.try_recv() {
                 Ok(Ok(text)) => {
                     self.apply_plugin_output(doc, output, &text);
-                    self.status = Some(format!("{title}: {}", tr("Done")));
+                    self.status = Some(format!("{title}: {}", self.tr("Done")));
                 }
                 Ok(Err(error)) => {
                     self.status = None;
@@ -1373,7 +1736,7 @@ impl App {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.status = None;
-                    self.show_error(tr("Plugin ended without a result"));
+                    self.show_error(self.tr("Plugin ended without a result"));
                 }
             },
             Job::Models {
@@ -1405,7 +1768,7 @@ impl App {
                             form.error = None;
                         }
                     }
-                    self.status = Some(tr("Models loaded"));
+                    self.status = Some(self.tr("Models loaded"));
                 }
                 Ok(Err(error)) => {
                     if let Some(form) = self.plugin_ui.form.as_mut() {
@@ -1426,11 +1789,12 @@ impl App {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.status = None;
+                    let message = self.tr("Models ended without a result");
                     if let Some(form) = self.plugin_ui.form.as_mut() {
                         if form.plugin == plugin && setting < form.loading.len() {
                             form.loading[setting] = false;
                             form.pending_open = None;
-                            form.error = Some(tr("Models ended without a result"));
+                            form.error = Some(message);
                         }
                     }
                 }
@@ -1512,81 +1876,128 @@ impl App {
     }
 }
 
-fn save_confirm(body: String) -> AlertDialog {
-    AlertDialog::new(tr("Unsaved changes"), body)
-        .button(tr("Save"))
-        .button(tr("Discard"))
-        .button(tr("Cancel"))
+fn save_confirm(app: &App, body: String) -> AlertDialog {
+    AlertDialog::new(app.tr("Unsaved changes"), body)
+        .button(app.tr("Save"))
+        .button(app.tr("Discard"))
+        .button(app.tr("Cancel"))
 }
 
-fn workspace_menu(row: &Row) -> Menu {
+fn editor_context_menu(app: &App) -> Menu {
+    let has_selection =
+        app.view().selected_text().is_some() || app.view().rect_selection().is_some();
+    let cut = if has_selection {
+        MenuEntry::action(app.tr("Cut")).shortcut("Ctrl+X")
+    } else {
+        MenuEntry::action(app.tr("Cut"))
+            .shortcut("Ctrl+X")
+            .disabled()
+    };
+    let copy = if has_selection {
+        MenuEntry::action(app.tr("Copy")).shortcut("Ctrl+C")
+    } else {
+        MenuEntry::action(app.tr("Copy"))
+            .shortcut("Ctrl+C")
+            .disabled()
+    };
+    let undo = if app.doc().can_undo() {
+        MenuEntry::action(app.tr("Undo")).shortcut("Ctrl+Z")
+    } else {
+        MenuEntry::action(app.tr("Undo"))
+            .shortcut("Ctrl+Z")
+            .disabled()
+    };
+    let redo = if app.doc().can_redo() {
+        MenuEntry::action(app.tr("Redo")).shortcut("Ctrl+Shift+Z")
+    } else {
+        MenuEntry::action(app.tr("Redo"))
+            .shortcut("Ctrl+Shift+Z")
+            .disabled()
+    };
+    Menu::new(vec![
+        cut,
+        copy,
+        MenuEntry::action(app.tr("Paste")).shortcut("Ctrl+V"),
+        MenuEntry::separator(),
+        MenuEntry::action(app.tr("Select all")).shortcut("Ctrl+A"),
+        MenuEntry::separator(),
+        undo,
+        redo,
+        MenuEntry::separator(),
+        MenuEntry::action(app.tr("Go to line")).shortcut("Ctrl+G"),
+    ])
+}
+
+fn tab_context_menu(app: &App, index: usize) -> Menu {
+    let has_path = app.docs.get(index).is_some_and(|doc| doc.path.is_some());
+    let copy_path = if has_path {
+        MenuEntry::action(app.tr("Copy path"))
+    } else {
+        MenuEntry::action(app.tr("Copy path")).disabled()
+    };
+    Menu::new(vec![
+        MenuEntry::action(app.tr("Close tab")).shortcut("Ctrl+W"),
+        MenuEntry::separator(),
+        copy_path,
+        MenuEntry::action(app.tr("Copy file name")),
+    ])
+}
+
+fn workspace_menu(app: &App, row: &Row) -> Menu {
     let open = if row.is_dir {
         if row.open {
-            tr("Collapse")
+            app.tr("Collapse")
         } else {
-            tr("Expand")
+            app.tr("Expand")
         }
     } else {
-        tr("Open")
+        app.tr("Open")
     };
     Menu::new(vec![
         MenuEntry::action(open),
         MenuEntry::separator(),
-        MenuEntry::action(tr("New file")),
-        MenuEntry::action(tr("New folder")),
+        MenuEntry::action(app.tr("New file")),
+        MenuEntry::action(app.tr("New folder")),
         MenuEntry::separator(),
-        MenuEntry::action(tr("Rename")),
-        MenuEntry::action(tr("Delete")),
+        MenuEntry::action(app.tr("Rename")),
+        MenuEntry::action(app.tr("Delete")),
         MenuEntry::separator(),
-        MenuEntry::action(tr("Refresh")),
+        MenuEntry::action(app.tr("Refresh")),
     ])
 }
 
-fn menu_entries() -> Vec<MenuEntry> {
+fn menu_entries(i18n: &LunaI18n) -> Vec<MenuEntry> {
     vec![
-        MenuEntry::action(tr("New file")).shortcut("Ctrl+N"),
-        MenuEntry::action(tr("Open file")).shortcut("Ctrl+O"),
-        MenuEntry::action(tr("Save")).shortcut("Ctrl+S"),
-        MenuEntry::action(tr("Save as…")).shortcut("Ctrl+Shift+S"),
-        MenuEntry::action(tr("Close tab")).shortcut("Ctrl+W"),
+        MenuEntry::action(i18n.tr("New file").to_owned()).shortcut("Ctrl+N"),
+        MenuEntry::action(i18n.tr("Open file").to_owned()).shortcut("Ctrl+O"),
+        MenuEntry::action(i18n.tr("Save").to_owned()).shortcut("Ctrl+S"),
+        MenuEntry::action(i18n.tr("Save as…").to_owned()).shortcut("Ctrl+Shift+S"),
+        MenuEntry::action(i18n.tr("Close tab").to_owned()).shortcut("Ctrl+W"),
         MenuEntry::separator(),
-        MenuEntry::action(tr("Find")).shortcut("Ctrl+F"),
-        MenuEntry::action(tr("Go to line")).shortcut("Ctrl+G"),
+        MenuEntry::action(i18n.tr("Find").to_owned()).shortcut("Ctrl+F"),
+        MenuEntry::action(i18n.tr("Go to line").to_owned()).shortcut("Ctrl+G"),
         MenuEntry::separator(),
-        MenuEntry::action(tr("Undo")).shortcut("Ctrl+Z"),
-        MenuEntry::action(tr("Redo")).shortcut("Ctrl+Shift+Z"),
+        MenuEntry::action(i18n.tr("Undo").to_owned()).shortcut("Ctrl+Z"),
+        MenuEntry::action(i18n.tr("Redo").to_owned()).shortcut("Ctrl+Shift+Z"),
         MenuEntry::separator(),
-        MenuEntry::action(tr("Toggle workspace")).shortcut("Ctrl+B"),
-        MenuEntry::action(tr("Open folder")),
+        MenuEntry::action(i18n.tr("Toggle workspace").to_owned()).shortcut("Ctrl+B"),
+        MenuEntry::action(i18n.tr("Open folder").to_owned()),
         MenuEntry::separator(),
-        MenuEntry::action(tr("Plugins…")).shortcut("Ctrl+Shift+P"),
-        MenuEntry::action(tr("Settings")).shortcut("Ctrl+,"),
-        MenuEntry::action(tr("About")),
+        MenuEntry::action(i18n.tr("Plugins…").to_owned()).shortcut("Ctrl+Shift+P"),
+        MenuEntry::action(i18n.tr("Settings").to_owned()).shortcut("Ctrl+,"),
+        MenuEntry::action(i18n.tr("About").to_owned()),
     ]
 }
 
-/// Menu bazowe + polecenia wtyczek (na końcu, po separatorze).
+/// Menu aplikacji. Polecenia wtyczek **nie** trafiają tutaj — mają własny
+/// panel („Wtyczki…”) i menu kontekstowe szyny, więc nie zaśmiecają pozycji
+/// po „O aplikacji”.
 fn menu_entries_with_plugins(
-    plugins: &[crate::plugins::Plugin],
+    i18n: &LunaI18n,
+    _plugins: &[crate::plugins::Plugin],
 ) -> (Vec<MenuEntry>, Vec<Option<(usize, usize)>>) {
-    let mut entries = menu_entries();
-    let mut map: Vec<Option<(usize, usize)>> = vec![None; entries.len()];
-    let with_commands = plugins.iter().any(|plugin| !plugin.commands.is_empty());
-    if with_commands {
-        entries.push(MenuEntry::separator());
-        map.push(None);
-    }
-    for (plugin_index, plugin) in plugins.iter().enumerate() {
-        if plugin.commands.is_empty() {
-            continue;
-        }
-        entries.push(MenuEntry::section(plugin.name.clone()));
-        map.push(None);
-        for (command_index, command) in plugin.commands.iter().enumerate() {
-            entries.push(MenuEntry::action(command.title.clone()));
-            map.push(Some((plugin_index, command_index)));
-        }
-    }
+    let entries = menu_entries(i18n);
+    let map = vec![None; entries.len()];
     (entries, map)
 }
 
@@ -1603,18 +2014,18 @@ pub const MENU_ABOUT: usize = 17;
 
 /// Uruchamia Luna Editor.
 pub fn run() -> Result<(), Box<dyn Error>> {
-    set_locale(libluna_i18n::preferred_locale());
-    libluna_i18n::load_catalogs_from_dirs();
+    let i18n = Rc::new(RefCell::new(crate::i18n::from_config()));
+    let title = i18n.borrow().tr("Luna Editor").to_owned();
+    let poll_i18n = Rc::clone(&i18n);
 
-    let mut app = App::with_prefs(Prefs::load());
+    let mut app = App::with_prefs_and_i18n(Prefs::load(), i18n);
     apply_cli_args(&mut app);
-    let mut ui_language = libluna_i18n::locale().language().to_owned();
+    let mut ui_language = app.language_code();
     let settings = ThemeSettings::load();
-    let system_dark = std::env::var("LUNA_SYSTEM_DARK")
-        .map(|value| !value.is_empty() && value != "0")
-        .unwrap_or(false);
+    let system_dark = libluna_core::system_dark();
 
-    let config = AppConfig::new("Luna Editor")
+    let config = AppConfig::new(title)
+        .poll(move || poll_i18n.borrow_mut().poll_config())
         .app_id("eu.luna.Editor")
         .initial_size(1120, 760)
         .monospace(true)
@@ -1623,7 +2034,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .escape_to_exit(false);
 
     run_app(config, move |frame: &mut Frame| {
-        let language = libluna_i18n::locale().language().to_owned();
+        let language = app.language_code();
         if language != ui_language {
             ui_language = language;
             app.rebuild_menu();
@@ -1633,14 +2044,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if let Some(text) = app.clipboard_text.take() {
             frame.copy_to_clipboard(text);
         }
+        if let Some(text) = app.primary_text.take() {
+            frame.copy_to_primary(text);
+        }
         if app.paste_requested {
             app.paste_requested = false;
             frame.paste_from_clipboard();
+        }
+        if app.primary_paste_requested {
+            app.primary_paste_requested = false;
+            frame.paste_from_primary();
         }
         app.apply_pending(frame);
         app.poll_plugins();
         crate::chat::poll(&mut app);
         crate::plugin_ui::tick(&mut app, frame.size, &frame.theme);
+        app.autosave_if_due();
         app.save_prefs_if_dirty();
         crate::ui::paint(&mut app, frame.scene, frame.size, &frame.theme, frame.text);
         frame.request_frame_after(Duration::from_millis(300));
@@ -1687,13 +2106,65 @@ fn apply_cli_args(app: &mut App) {
     }
 }
 
+/// Ile wpisów pamięta historia schowka (tyle mieści się bez przewijania palety).
+const PASTE_HISTORY_LIMIT: usize = 8;
+
+/// Jednowierszowy podgląd wpisu historii (bez znaków sterujących, przycięty).
+fn paste_preview(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|ch| {
+            if ch == '\n' || ch == '\r' || ch == '\t' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX: usize = 64;
+    if flat.chars().count() <= MAX {
+        flat
+    } else {
+        let mut short: String = flat.chars().take(MAX).collect();
+        short.push('…');
+        short
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn menu_indices_match_entries() {
-        assert_eq!(menu_entries().len(), MENU_ABOUT + 1);
+        assert_eq!(menu_entries(&crate::i18n::new("en")).len(), MENU_ABOUT + 1);
+    }
+
+    #[test]
+    fn plugin_commands_are_not_appended_to_the_app_menu() {
+        let plugin = plugins::Plugin {
+            dir: std::path::PathBuf::from("/tmp/ai"),
+            id: "ai".into(),
+            name: "AI Writer".into(),
+            version: "1".into(),
+            author: String::new(),
+            description: String::new(),
+            entry: "run.sh".into(),
+            interpreter: Some("sh".into()),
+            commands: vec![plugins::PluginCommand {
+                id: "ask".into(),
+                title: "Zapytaj AI…".into(),
+                prompt: true,
+                context: plugins::Context::Document,
+                output: plugins::Output::Insert,
+            }],
+            settings: Vec::new(),
+            chat: false,
+        };
+        let (entries, map) = menu_entries_with_plugins(&crate::i18n::new("en"), &[plugin]);
+        assert_eq!(entries.len(), MENU_ABOUT + 1);
+        assert!(map.iter().all(Option::is_none));
     }
 
     #[test]
@@ -1947,10 +2418,10 @@ mod tests {
             .iter()
             .position(|row| row.path == dir.join("src"))
             .unwrap();
-        let menu = workspace_menu(&app.workspace.rows[src]);
+        let menu = workspace_menu(&app, &app.workspace.rows[src]);
         assert!(matches!(
             &menu.entries()[TREE_OPEN],
-            MenuEntry::Action { label, .. } if label == &tr("Expand")
+            MenuEntry::Action { label, .. } if label == &app.tr("Expand")
         ));
         app.workspace.toggle_dir(&dir.join("src"));
         let src = app
@@ -1959,10 +2430,10 @@ mod tests {
             .iter()
             .position(|row| row.path == dir.join("src"))
             .unwrap();
-        let menu = workspace_menu(&app.workspace.rows[src]);
+        let menu = workspace_menu(&app, &app.workspace.rows[src]);
         assert!(matches!(
             &menu.entries()[TREE_OPEN],
-            MenuEntry::Action { label, .. } if label == &tr("Collapse")
+            MenuEntry::Action { label, .. } if label == &app.tr("Collapse")
         ));
         let file = app
             .workspace
@@ -1970,10 +2441,10 @@ mod tests {
             .iter()
             .find(|row| row.path == dir.join("README.md"))
             .unwrap();
-        let menu = workspace_menu(file);
+        let menu = workspace_menu(&app, file);
         assert!(matches!(
             &menu.entries()[TREE_OPEN],
-            MenuEntry::Action { label, .. } if label == &tr("Open")
+            MenuEntry::Action { label, .. } if label == &app.tr("Open")
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2042,6 +2513,25 @@ mod tests {
         }
         assert!(app.plugins.job.is_none(), "plugin job did not finish");
         assert_eq!(app.doc().view.text(), "abcX");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosave_writes_dirty_file_with_path() {
+        let dir = std::env::temp_dir().join(format!("luna-editor-autosave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.txt");
+        std::fs::write(&path, "start").unwrap();
+        let mut app = App::with_text(Some(path.clone()), "start");
+        app.prefs.autosave = true;
+        app.insert_text("!");
+        assert!(app.dirty());
+        app.last_edit = Some(Instant::now() - Duration::from_secs(5));
+        app.autosave_if_due();
+        assert!(!app.dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "!start");
+        assert_eq!(app.status, Some(app.tr("Autosaved")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

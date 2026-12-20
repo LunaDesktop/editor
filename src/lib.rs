@@ -17,6 +17,7 @@ pub mod document;
 pub mod plugin_ui;
 pub mod plugins;
 pub mod prefs;
+pub mod rail;
 pub mod syntax;
 pub mod ui;
 pub mod workspace;
@@ -27,3 +28,5 @@ use std::error::Error;
 pub fn run_editor() -> Result<(), Box<dyn Error>> {
     app::run()
 }
+
+pub mod i18n;
